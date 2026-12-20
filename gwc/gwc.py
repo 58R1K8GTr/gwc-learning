@@ -1,4 +1,5 @@
 import re
+import time
 from json import load
 from pathlib import Path
 from random import choice
@@ -6,24 +7,25 @@ import sys
 
 import gi
 
-gi.require_version("Pango", "1.0")
+gi.require_version("GLib", "2.0")
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gtk  # noqa
-from gi.repository import Pango  # noqa
+from gi.repository import GLib, Gtk  # noqa
+
+from gwc.widgets import KeyboardWidget, ScalableImage  # noqa
 
 
-def retornar_local():
-    if getattr(sys, 'frozen', False) and hasattr(sys, '_MEIPASS'):
+def retornar_local() -> Path:
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
         return Path(sys._MEIPASS)
-    else:
-        return Path('.')
+    return Path(__file__).resolve().parent.parent
+
 
 local_da_execucao = retornar_local()
 
-with open(local_da_execucao / "config/teclas.json") as arquivo:
+with open(local_da_execucao / "config/teclas.json", encoding="utf-8") as arquivo:
     dicionário = load(arquivo)
 
-# refatorar. mover para outro escopo?
+# Mapeamento de shift e dedos (ABNT2)
 right_shift = "qwertasdfgzxcvbãáâàêé"
 left_shift = "yuiophjklçnmíõôóú"
 lr = right_shift + left_shift
@@ -40,50 +42,81 @@ dedos = [
 jogo1 = "abcdefghijklmnopqrstuvxwyzç,.;/~]´[\\"
 jogo4 = "ãêáõôéâíóúà`´~^" + "ãêáõôéâíóúà".upper()
 
-with open(local_da_execucao / "palavras.txt", "r") as file:
-    palavras = set([palavra.strip() for palavra in file.readlines()])
+with open(local_da_execucao / "palavras.txt", "r", encoding="utf-8") as file:
+    palavras = {p.strip() for p in file if p.strip()}
 
-if Path("palavras_erradas.txt").exists():
-    with open("palavras_erradas.txt") as file:
-        palavras_erradas = set([palavra.strip() for palavra in file.readlines()])
+palavras_erradas_path = local_da_execucao / "palavras_erradas.txt"
+if not palavras_erradas_path.exists() and Path("palavras_erradas.txt").exists():
+    palavras_erradas_path = Path("palavras_erradas.txt")
+
+if palavras_erradas_path.exists():
+    with open(palavras_erradas_path, encoding="utf-8") as file:
+        palavras_erradas = {p.strip() for p in file if p.strip()}
     palavras -= palavras_erradas
 else:
     palavras_erradas = set()
+
 palavras = list(palavras)
 palavras_erradas = list(palavras_erradas)
 
 
-def colorir(texto, posicao, cor="green1"):
-    """
-    Função que colore um texto em uma determinada posição.
-    """
-    texto = list(map("".join, re.findall(r"(\s*)(\S*)(\s*)", texto)))
-    # texto = texto.split(' ')  # não remova o espaço
-    texto[posicao] = f'<span color="{cor}">{texto[posicao]}</span>'
-    return "".join(texto)
+def colorir(texto: str, posicao: int, cor: str = "#26a269") -> str:
+    """Colore a palavra na posição informada escapando markup XML com segurança."""
+    tokens = ["".join(t) for t in re.findall(r"(\s*)(\S*)(\s*)", texto)]
+    tokens = [t for t in tokens if t != ""]
+    if not tokens:
+        return ""
+    escapados = [GLib.markup_escape_text(t) for t in tokens]
+    if 0 <= posicao < len(escapados):
+        escapados[posicao] = f'<span color="{cor}" weight="bold">{escapados[posicao]}</span>'
+    return "".join(escapados)
 
 
 class Janela:
     def __init__(self):
-        # criando objetos.
-        pango = Pango.FontDescription("ubuntu 17")
         self._apagar = False
         self.cache = ""
         self.red_cache = ""
         self.prof_cache = ""
-        self.builder = Gtk.Builder()
         self.texto_do_arquivo = []
+        self._total_linhas_arquivo = 0
         self.n_word_cache = -1
         self.jogo_escolhido = "0"
-        self.n_jogos = {'0': lambda: 1, "1": self._jogo1, "2": self._jogo2, "3": self._jogo3}
+        self.n_jogos = {
+            "0": lambda: None,
+            "1": self._jogo1,
+            "2": self._jogo2,
+            "3": self._jogo3,
+        }
 
-        # obtendo a interface glade.
+        # Estado responsivo
+        self._is_compact = False
+        self._split_ratio = 0.65
+        self._programmatic_paned = False
+        self._current_font_pt = 0
+        self._popover_key = None
+        self._pending_popover_reposition = False
+
+        # Métricas de digitação
+        self._hits = 0
+        self._misses = 0
+        self._start_time = None
+        self._prev_aluno_len = 0
+        self._atualizando_programaticamente = False
+
+        # Interface Glade
+        self.builder = Gtk.Builder()
         self.builder.add_from_file(str(local_da_execucao / "gwc.glade"))
 
-        # obtendo objetos.
         self._janela = self.builder.get_object("janela")
+        self._root_box = self.builder.get_object("root_box")
+        self._workspace_paned = self.builder.get_object("workspace_paned")
+        self._keyboard_slot = self.builder.get_object("keyboard_slot")
+        self._maos_slot = self.builder.get_object("maos_slot")
+        self._sidebar_scroll = self.builder.get_object("sidebar_scroll")
+        self._sidebar_flow = self.builder.get_object("sidebar_flow")
+
         self._mostrar_maos = self.builder.get_object("mostrar_maos")
-        self._maos = self.builder.get_object("maos")
         self._auto_apagar = self.builder.get_object("auto_apagar")
         self._professor = self.builder.get_object("professor")
         self._aluno = self.builder.get_object("aluno")
@@ -99,18 +132,46 @@ class Janela:
         self._area_opcoes = self.builder.get_object("area_opcoes")
         self._niveis_botao = self.builder.get_object("níveis")
         self._remover_palavra = self.builder.get_object("remover_palavra")
+        self._reset_stats = self.builder.get_object("reset_stats")
+        self._finger_label = self.builder.get_object("finger_label")
+        self._stats_label = self.builder.get_object("stats_label")
 
-        with open(local_da_execucao / "config/imagens.json") as arquivo:
-            imagens = load(arquivo)
-            self.imagens = {
-                chave: self.builder.get_object(valor)
-                for chave, valor in imagens.items()
-            }
+        # Widgets responsivos de teclado e mãos
+        self._keyboard = KeyboardWidget(local_da_execucao)
+        self._keyboard.show()
+        self._keyboard_slot.pack_start(self._keyboard, True, True, 0)
 
-        # conectando objetos.
+        self._maos = ScalableImage(local_da_execucao / "imagens" / "mãos.png")
+        self._maos.show()
+        self._maos_slot.pack_start(self._maos, True, True, 0)
+
+        self._popover.set_relative_to(self._keyboard)
+
+        # CSS responsivo para fonte das caixas de texto e estilo limpo
+        self._font_css_provider = Gtk.CssProvider()
+        self._professor.get_style_context().add_provider(
+            self._font_css_provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+        self._aluno.get_style_context().add_provider(
+            self._font_css_provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+        self._aplicar_fonte(14)
+
+        # Configuração da janela: tamanho mínimo definido, sem tamanho máximo (ideal para Sway)
+        self._janela.set_resizable(True)
+        self._janela.set_size_request(480, 420)
+        self._janela.set_title("GWC Learning — Aprenda a Digitar")
+
+        # Conectando sinais
         self._janela.connect("destroy", Gtk.main_quit)
+        self._janela.connect("size-allocate", self._on_window_size_allocate)
+        self._workspace_paned.connect("size-allocate", self._on_paned_size_allocate)
+        self._workspace_paned.connect("notify::position", self._on_paned_position_changed)
+        self._keyboard.connect("size-allocate", self._on_keyboard_size_allocate)
+        self._keyboard.connect("button-press-event", lambda *_: self._aluno.grab_focus())
+
         self._mostrar_maos.connect("toggled", self.mostrar_imagem)
-        self._aluno_texto.connect("end-user-action", self.aluno_digitando)
+        self._aluno_texto.connect("end-user-action", self._on_aluno_user_action)
         self._professor_texto.connect("end-user-action", self.professor_digitando)
         self._auto_apagar.connect("toggled", self.auto_apagar_clicado)
         self._arquivo.connect("file-set", self.arquivo_escolhido)
@@ -118,114 +179,267 @@ class Janela:
         self._jogos.connect("changed", self.jogo_alterado)
         self._niveis_botao.connect("changed", self._nivel_alterado)
         self._remover_palavra.connect("clicked", self._remover_palavra_funcao)
+        self._reset_stats.connect("clicked", self._resetar_metricas)
 
-        # configurando.
-        self._janela.set_title("programa para aprender a digitar")
-        self._professor.modify_font(pango)
-        self._aluno.modify_font(pango)
+        self._atualizar_stats_label()
 
-    def mostrar_imagem(self, widget):
-        """Método que mostra a imagem dos dedos."""
-        self._maos.set_visible(not self._maos.is_visible())
+    def _aplicar_fonte(self, pt: int) -> None:
+        if pt == self._current_font_pt:
+            return
+        self._current_font_pt = pt
+        css = f"textview {{ font-size: {pt}pt; }}".encode("utf-8")
+        self._font_css_provider.load_from_data(css)
 
-    def aluno_digitando(self, widget):
-        """
-        Método que verifica qual caracter foi pressionado e define a próxima imagem.
-        """
+    def _on_window_size_allocate(self, _widget: Gtk.Widget, alloc) -> None:
+        w, h = alloc.width, alloc.height
+        # Alterna layout horizontal <-> vertical com histerese para evitar oscilação
+        if not self._is_compact and w < 620:
+            self._is_compact = True
+            self._root_box.set_orientation(Gtk.Orientation.VERTICAL)
+            self._sidebar_flow.set_max_children_per_line(4)
+            self._sidebar_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.NEVER)
+            self._sidebar_scroll.set_propagate_natural_height(True)
+        elif self._is_compact and w >= 680:
+            self._is_compact = False
+            self._root_box.set_orientation(Gtk.Orientation.HORIZONTAL)
+            self._sidebar_flow.set_max_children_per_line(1)
+            self._sidebar_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            self._sidebar_scroll.set_propagate_natural_height(False)
+
+        # Escala a fonte suavemente conforme o tamanho da janela
+        pt = max(11, min(22, int(round(min(w / 54.0, h / 36.0)))))
+        self._aplicar_fonte(pt)
+
+    def _on_paned_size_allocate(self, paned: Gtk.Paned, alloc) -> None:
+        if alloc.height <= 0:
+            return
+        target = int(round(alloc.height * self._split_ratio))
+        current = paned.get_position()
+        if abs(current - target) > 2:
+            self._programmatic_paned = True
+            try:
+                paned.set_position(target)
+            finally:
+                self._programmatic_paned = False
+
+    def _on_paned_position_changed(self, paned: Gtk.Paned, _pspec) -> None:
+        if self._programmatic_paned:
+            return
+        h = paned.get_allocated_height()
+        if h > 100:
+            self._split_ratio = max(0.30, min(0.85, paned.get_position() / h))
+
+    def _on_keyboard_size_allocate(self, _widget: Gtk.Widget, _alloc) -> None:
+        if self._popover_key and self._popover.get_visible() and not self._pending_popover_reposition:
+            self._pending_popover_reposition = True
+            GLib.idle_add(self._reposicionar_popover)
+
+    def _reposicionar_popover(self) -> bool:
+        self._pending_popover_reposition = False
+        if self._popover_key and self._popover.get_visible():
+            rect = self._keyboard.get_key_rect(self._popover_key)
+            if rect is not None:
+                self._popover.set_pointing_to(rect)
+        return False
+
+    def _on_aluno_user_action(self, widget: Gtk.TextBuffer) -> None:
+        if self._atualizando_programaticamente:
+            return
+        if self.jogo_escolhido == "0":
+            self.aluno_digitando(widget)
+        else:
+            self._jogo(widget)
+
+    def mostrar_imagem(self, widget: Gtk.CheckButton) -> None:
+        """Mostra ou oculta o diagrama de posicionamento das mãos."""
+        ativo = widget.get_active()
+        self._maos_slot.set_visible(ativo)
+        if ativo:
+            self._split_ratio = max(self._split_ratio, 0.72)
+        else:
+            self._split_ratio = 0.65
+        h = self._workspace_paned.get_allocated_height()
+        if h > 0:
+            self._programmatic_paned = True
+            try:
+                self._workspace_paned.set_position(int(round(h * self._split_ratio)))
+            finally:
+                self._programmatic_paned = False
+
+    def _registrar_tentativa(self, acertou: bool, qtd: int = 1) -> None:
+        if self._start_time is None:
+            self._start_time = time.monotonic()
+        if acertou:
+            self._hits += max(1, qtd)
+        else:
+            self._misses += max(1, qtd)
+        self._atualizar_stats_label()
+
+    def _atualizar_stats_label(self) -> None:
+        total = self._hits + self._misses
+        precisao = int(round((100.0 * self._hits) / total)) if total > 0 else 100
+        ppm = 0
+        if self._start_time is not None and self._hits > 0:
+            minutos = (time.monotonic() - self._start_time) / 60.0
+            if minutos >= (2.0 / 60.0):
+                ppm = int(round((self._hits / 5.0) / minutos))
+        linha_info = ""
+        if self._total_linhas_arquivo > 0:
+            feitas = self._total_linhas_arquivo - len(self.texto_do_arquivo)
+            linha_info = f" | Linha {feitas}/{self._total_linhas_arquivo}"
+        self._stats_label.set_text(
+            f"Acertos: {self._hits} | Erros: {self._misses} | Precisão: {precisao}% | {ppm} PPM{linha_info}"
+        )
+
+    def _resetar_metricas(self, _widget=None) -> None:
+        self._hits = 0
+        self._misses = 0
+        self._start_time = None
+        self._atualizar_stats_label()
+        self._aluno.grab_focus()
+
+    def aluno_digitando(self, widget: Gtk.TextBuffer) -> None:
+        """Verifica o texto digitado e atualiza as teclas e métricas."""
         prof = self._professor_texto
         aluno = widget
-        texto = self._obter_texto('aluno')
-        texto_professor = self._obter_texto('professor')
+        texto = self._obter_texto("aluno")
+        texto_professor = self._obter_texto("professor")
+
+        if texto_professor:
+            if texto_professor.startswith(texto):
+                if len(texto) > self._prev_aluno_len:
+                    self._registrar_tentativa(True, len(texto) - self._prev_aluno_len)
+            elif texto and len(texto) >= self._prev_aluno_len:
+                self._registrar_tentativa(False, 1)
+
         self._normalizar_imagem()
-        self._textos_iguais(texto, texto_professor, prof, aluno)
+        concluiu = self._textos_iguais(texto, texto_professor, prof, aluno)
+        if concluiu:
+            self._prev_aluno_len = 0
+        else:
+            self._prev_aluno_len = len(self._obter_texto("aluno"))
         self._imagens(prof, aluno)
 
-    def _textos_iguais(self, texto, texto_professor, prof, aluno):
-        """Método que verifica se o texto é igual."""
-        if texto_professor == texto:
+    def _textos_iguais(self, texto: str, texto_professor: str, prof: Gtk.TextBuffer, aluno: Gtk.TextBuffer) -> bool:
+        """Verifica se o aluno completou o texto do professor."""
+        if texto_professor == texto and texto_professor != "":
             if self.texto_do_arquivo:
-                prof.set_text(self.texto_do_arquivo[0])
-                self.professor_digitando(self._professor_texto)
-                texto_professor = self.texto_do_arquivo.pop(0)
+                proxima = self.texto_do_arquivo.pop(0)
+                self._set_buffer_text(prof, proxima)
                 self.n_word_cache = -1
+                self.professor_digitando(self._professor_texto)
             else:
                 self.remover_arquivo(None)
-                prof.set_text("")
-            aluno.set_text("")
+                self._set_buffer_text(prof, "")
+            self._set_buffer_text(aluno, "")
+            self._atualizar_stats_label()
+            return True
+        return False
 
-    def _textos_iguais_jogo_2(self, texto, texto_professor, prof, aluno):
-        """Método que verifica se o texto é igual."""
-        if texto_professor == texto:
+    def _textos_iguais_jogo_2(self, texto: str, texto_professor: str, prof: Gtk.TextBuffer, aluno: Gtk.TextBuffer) -> bool:
+        """Verifica se o aluno completou a palavra no Jogo 2."""
+        if texto_professor == texto and texto_professor != "":
             if self.texto_do_arquivo:
-                prof.set_text(self.texto_do_arquivo[0])
-                self.professor_digitando(self._professor_texto)
-                texto_professor = self.texto_do_arquivo.pop(0)
+                proxima = self.texto_do_arquivo.pop(0)
+                self._set_buffer_text(prof, proxima)
                 self.n_word_cache = -1
+                self.professor_digitando(self._professor_texto)
             else:
-                prof.set_text("")
-            aluno.set_text("")
+                self._set_buffer_text(prof, "")
+            self._set_buffer_text(aluno, "")
+            return True
+        return False
 
-    def _imagens(self, prof, aluno):
-        """Método que define a imagem como vermelha ou branca."""
-        texto = self._obter_texto('aluno')
-        texto_professor = self._obter_texto('professor')
+    def _set_buffer_text(self, buf: Gtk.TextBuffer, text: str) -> None:
+        self._atualizando_programaticamente = True
+        try:
+            buf.set_text(text)
+        finally:
+            self._atualizando_programaticamente = False
+
+    def _imagens(self, _prof: Gtk.TextBuffer, _aluno: Gtk.TextBuffer) -> None:
+        """Define os destaques de tecla (branca = próxima, vermelha = erro)."""
+        texto = self._obter_texto("aluno")
+        texto_professor = self._obter_texto("professor")
+        if not texto_professor:
+            self._esconder_popup()
+            return
+
         if texto_professor.startswith(texto) and texto_professor != texto:
-            # define a imagem como branca
-            self.cache = texto_professor[len(texto) :][0]
+            self.cache = texto_professor[len(texto):][0]
             self._definir_imagem(self.cache, "brancas")
         elif not texto_professor.startswith(texto):
-            # define a imagem como vermelha
             if all([texto, self._apagar]):
-                self._aluno.do_backspace(self._aluno)
+                self._atualizando_programaticamente = True
+                try:
+                    self._aluno.do_backspace(self._aluno)
+                finally:
+                    self._atualizando_programaticamente = False
+                self._prev_aluno_len = len(self._obter_texto("aluno"))
+                texto = self._obter_texto("aluno")
             elif texto:
                 self._definir_imagem("backspace", "brancas")
-            self.red_cache = texto[-1]
-            self._definir_imagem(self.red_cache, "vermelhas")
+            if texto:
+                self.red_cache = texto[-1]
+                self._definir_imagem(self.red_cache, "vermelhas")
         self._colorir_texto(texto_professor, texto)
 
-    def _imagens_jogo_2(self, prof, aluno):
-        """Método que define a imagem como vermelha ou branca."""
-        texto = self._obter_texto('aluno')
-        texto_professor = self._obter_texto('professor')
+    def _imagens_jogo_2(self, _prof: Gtk.TextBuffer, _aluno: Gtk.TextBuffer) -> None:
+        """Define os destaques de tecla no Jogo 2 conforme a dificuldade."""
+        texto = self._obter_texto("aluno")
+        texto_professor = self._obter_texto("professor")
+        if not texto_professor:
+            return
+
         if texto_professor.startswith(texto) and texto_professor != texto:
-            # define a imagem como branca
-            self.cache = texto_professor[len(texto) :][0]
-            botao_ativo = int(self._niveis_botao.get_active_id())
+            self.cache = texto_professor[len(texto):][0]
+            botao_ativo = int(self._niveis_botao.get_active_id() or "0")
             if botao_ativo > 0:
                 self._definir_imagem(self.cache, "interrogacao", "pequenas")
             else:
                 self._definir_imagem(self.cache, "brancas")
         elif not texto_professor.startswith(texto):
-            # define a imagem como vermelha
-            # fazer o do_backspace ou definir backspace como brancas
             if all([texto, self._apagar]):
-                self._aluno.do_backspace(self._aluno)
+                self._atualizando_programaticamente = True
+                try:
+                    self._aluno.do_backspace(self._aluno)
+                finally:
+                    self._atualizando_programaticamente = False
+                self._prev_aluno_len = len(self._obter_texto("aluno"))
+                texto = self._obter_texto("aluno")
             elif texto:
                 self._definir_imagem("backspace", "brancas")
-            self.red_cache = texto[-1]
-            self._definir_imagem(self.red_cache, "interrogacao", 'pequenas_red')
+            if texto:
+                self.red_cache = texto[-1]
+                self._definir_imagem(self.red_cache, "interrogacao", "pequenas_red")
         self._colorir_texto(texto_professor, texto)
 
-    def professor_digitando(self, widget):
-        """Método que gerencia a popup e define a próxima imagem como branca."""
-        texto_professor = self._obter_texto('professor')
-        if len(texto_professor) == 1 or self.texto_do_arquivo:
+    def professor_digitando(self, _widget: Gtk.TextBuffer) -> None:
+        """Gerencia o destaque inicial quando o texto do professor muda."""
+        if self._atualizando_programaticamente:
+            return
+        texto_professor = self._obter_texto("professor")
+        if texto_professor:
             self._normalizar_imagem()
             self.cache = self.prof_cache = texto_professor[0]
             self._definir_imagem(self.prof_cache, "brancas")
-        elif not texto_professor:
+            self.n_word_cache = -1
+        else:
             self._normalizar_imagem()
-            self._popover.hide()
-            self._poplabel.set_text("")
+            self._esconder_popup()
 
-    def auto_apagar_clicado(self, widget):
-        """Método que seta a variável _apagar para verdadeiro ou falso e apaga o texto do aluno."""
+    def auto_apagar_clicado(self, _widget: Gtk.CheckButton) -> None:
         self._apagar = not self._apagar
-        self._aluno_texto.set_text("")
-        self.aluno_digitando(self._aluno_texto)
+        self._set_buffer_text(self._aluno_texto, "")
+        self._prev_aluno_len = 0
+        if self.jogo_escolhido == "0":
+            self.aluno_digitando(self._aluno_texto)
+        else:
+            self._jogo(None)
+        self._aluno.grab_focus()
 
-    def _normalizar_imagem(self):
-        """Método que volta a imagem ao padrão."""
+    def _normalizar_imagem(self) -> None:
+        """Retorna as teclas previamente destacadas ao estado normal."""
         if self.cache:
             self._definir_imagem(self.cache, "normais")
             self.cache = ""
@@ -237,124 +451,153 @@ class Janela:
             self._definir_imagem(self.prof_cache, "normais")
             self.prof_cache = ""
 
-    # argumentos:
-    # letra -> qualquer letra do alfabeto português, com ou sem acento.
-    # pasta -> nome da pasta onde contem a imagem.
-    # o que pode ser passado para pasta: brancas, interrogacao, normais, vermelhas.
-    # nomeNaoDicionario -> é um nome que não contem no dicionário.
-    # o que pode ser passado para nomeNaoDicionario: pequenas, pequenas_red
-    def _definir_imagem(self, letra, pasta, nomeNaoDicionario=""):
-        """Método que define a imagem."""
-        for imagem in dicionário.get(letra.lower(), letra.lower()):
-            quadro = self.imagens.get(imagem)
-            if bool(quadro):
-                local_imagem = f"imagens/{pasta}/{nomeNaoDicionario or imagem}.png"
-                quadro.set_from_file(str(local_da_execucao / local_imagem))
-        if pasta == "brancas":
-            self._dedos(letra, imagem, quadro)
-        if all([letra.isupper(), letra.lower() in lr]):
-            if imagem.lower() in right_shift:
+    def _definir_imagem(self, letra: str, pasta: str, nomeNaoDicionario: str = "") -> None:
+        """Atualiza a aparência de uma ou mais teclas para um caractere."""
+        if not letra:
+            return
+
+        sequencia = dicionário.get(letra.lower(), [letra.lower()])
+        ultima_tecla = None
+        for imagem in sequencia:
+            ultima_tecla = imagem
+            self._keyboard.set_key_image(imagem, pasta, nomeNaoDicionario or imagem)
+
+        if pasta == "brancas" and ultima_tecla is not None:
+            self._dedos(letra, ultima_tecla)
+
+        if letra.isupper() and letra.lower() in lr and ultima_tecla is not None:
+            shift = None
+            if ultima_tecla.lower() in right_shift:
                 shift = "direito"
-            elif imagem.lower() in left_shift:
+            elif ultima_tecla.lower() in left_shift:
                 shift = "esquerdo"
-            quadro = self.imagens.get(f"shift_{shift}")
-            imagem = f"imagens/{pasta}/shift_{shift}.png"
-            quadro.set_from_file(str(local_da_execucao / imagem))
+            if shift:
+                shift_key = f"shift_{shift}"
+                if pasta == "interrogacao" and nomeNaoDicionario == "pequenas_red":
+                    self._keyboard.set_key_image(shift_key, pasta, f"shift_{shift}_vermelho")
+                else:
+                    self._keyboard.set_key_image(shift_key, pasta, shift_key)
 
-    def _limpar_texto(self, usuario="aluno"):
-        """Método que limpa o texto do aluno, professor ou ambos."""
-        # 'aluno', 'professor', 'ambos'
+    def _limpar_texto(self, usuario: str = "aluno") -> None:
         prof, aluno = self._professor_texto, self._aluno_texto
-        if usuario == "aluno":
-            aluno.delete(aluno.get_start_iter(), aluno.get_end_iter())
-        elif usuario == "professor":
-            prof.delete(prof.get_start_iter(), prof.get_end_iter())
-        elif usuario == "ambos":
-            prof.delete(prof.get_start_iter(), prof.get_end_iter())
-            aluno.delete(aluno.get_start_iter(), aluno.get_end_iter())
+        self._atualizando_programaticamente = True
+        try:
+            if usuario in ("aluno", "ambos"):
+                aluno.delete(aluno.get_start_iter(), aluno.get_end_iter())
+                self._prev_aluno_len = 0
+            if usuario in ("professor", "ambos"):
+                prof.delete(prof.get_start_iter(), prof.get_end_iter())
+                self.n_word_cache = -1
+        finally:
+            self._atualizando_programaticamente = False
 
-    def _obter_texto(self, usuario):
-        """Método que obtem o texto do aluno ou o do professor."""
-        if usuario == 'aluno':
-            user = self._aluno_texto
-        elif usuario == 'professor':
-            user = self._professor_texto
-        texto = user.get_text(user.get_start_iter(), user.get_end_iter(), False)
-        return texto
+    def _obter_texto(self, usuario: str) -> str:
+        user = self._aluno_texto if usuario == "aluno" else self._professor_texto
+        return user.get_text(user.get_start_iter(), user.get_end_iter(), False)
 
-    def _dedos(self, letra, imagem, quadro):
-        """
-        Método que mostra a popup na imagem correta com o número do dedo correto.
-        """
-        for conjunto in dedos:
-            if imagem.lower() in conjunto or letra.lower() in conjunto:
-                texto = str(dedos.index(conjunto) % 4 + 1)
-                self._mostrar_popup(quadro, texto)
+    def _dedos(self, letra: str, imagem: str) -> None:
+        """Exibe a indicação do dedo correto na tecla alvo."""
+        for idx, conjunto in enumerate(dedos):
+            if (imagem and imagem.lower() in conjunto) or letra.lower() in conjunto:
+                texto = str(idx % 4 + 1)
+                self._mostrar_popup(imagem, texto)
+                return
         if letra == " ":
-            self._mostrar_popup(quadro, "5")
+            self._mostrar_popup("espaço", "5")
+        else:
+            self._esconder_popup()
 
-    def arquivo_escolhido(self, widget):
-        """Método que abre o arquivo e exibe a primeira palavra."""
+    def arquivo_escolhido(self, widget: Gtk.FileChooserButton) -> None:
+        """Abre um arquivo de texto e inicia o treino linha a linha."""
+        filename = widget.get_filename()
+        if not filename:
+            return
         self._limpar_texto("ambos")
-        with open(widget.get_filename(), "r") as f:
-            self.texto_do_arquivo = f.readlines()
-        self.aluno_digitando(self._aluno_texto)
+        try:
+            with open(filename, "r", encoding="utf-8", errors="replace") as f:
+                linhas = [linha.replace("\r\n", "\n") for linha in f.readlines()]
+        except OSError:
+            return
 
-    def remover_arquivo(self, widget):
-        """Método que remove o arquivo."""
+        if not linhas:
+            return
+
+        self.texto_do_arquivo = linhas
+        self._total_linhas_arquivo = len(linhas)
+        primeira = self.texto_do_arquivo.pop(0)
+        self._set_buffer_text(self._professor_texto, primeira)
+        self.professor_digitando(self._professor_texto)
+        self._atualizar_stats_label()
+        self._aluno.grab_focus()
+
+    def remover_arquivo(self, _widget=None) -> None:
+        """Remove o arquivo selecionado e limpa os campos."""
         if self._arquivo.get_filename():
             self._arquivo.unselect_file(self._arquivo.get_file())
-        # limpar o self.texto_do_arquivo, aluno, professor e normalizar as imagens
         self._normalizar_imagem()
         self.texto_do_arquivo = []
+        self._total_linhas_arquivo = 0
         self._limpar_texto("ambos")
-        self._popover.hide()
+        self._esconder_popup()
+        self._atualizar_stats_label()
 
-    def _mostrar_popup(self, tecla, texto):
-        """Método que mostra a popup."""
-        self._popover.hide()
+    def _mostrar_popup(self, key_name: str, texto: str) -> None:
+        self._finger_label.set_text(f"Dedo: {texto}")
+        rect = self._keyboard.get_key_rect(key_name)
+        if rect is None:
+            return
+        self._popover_key = key_name
         self._poplabel.set_text(f"dedo: {texto}")
-        self._popover.set_relative_to(tecla)
-        self._popover.show()
+        if self._keyboard.get_realized() and rect.width > 1:
+            self._popover.set_pointing_to(rect)
+            if not self._popover.get_visible():
+                self._popover.show()
+        else:
+            GLib.idle_add(self._mostrar_popup_realizado)
 
-    def jogo_alterado(self, widget):
-        """Método que altera o tipo de jogo."""
+    def _mostrar_popup_realizado(self) -> bool:
+        if self._popover_key and self._keyboard.get_realized():
+            rect = self._keyboard.get_key_rect(self._popover_key)
+            if rect is not None and rect.width > 1:
+                self._popover.set_pointing_to(rect)
+                self._popover.show()
+        return False
+
+    def _esconder_popup(self) -> None:
+        self._popover_key = None
+        self._popover.hide()
+        self._poplabel.set_text("")
+        self._finger_label.set_text("Dedo: —")
+
+    def jogo_alterado(self, widget: Gtk.ComboBoxText) -> None:
+        """Alterna entre modo livre e os jogos de treinamento."""
         self.remover_arquivo(None)
-        cache = self.jogo_escolhido
-        self.jogo_escolhido = widget.get_active_id()
+        self._keyboard.reset_all()
+        self.cache = ""
+        self.red_cache = ""
+        self.prof_cache = ""
+        self.jogo_escolhido = widget.get_active_id() or "0"
         self._niveis_botao.set_active_id("0")
-        for a in jogo1:
-            self._definir_imagem(a, "normais")
+
         if self.jogo_escolhido == "0":
-            self._aluno_texto.connect("end-user-action", self.aluno_digitando)
-            self._aluno_texto.disconnect_by_func(self._jogo)
-            self._normalizar_imagem()
             self._niveis.set_visible(False)
             self._professor.set_sensitive(True)
             self._area_arquivo.set_sensitive(True)
             self._area_opcoes.set_sensitive(True)
             self._remover_palavra.set_visible(False)
         else:
-            self._aluno_texto.connect("end-user-action", self._jogo)
-            if cache == "0":
-                self._aluno_texto.disconnect_by_func(self.aluno_digitando)
             self._niveis.set_visible(True)
             self._professor.set_sensitive(False)
             self._area_arquivo.set_sensitive(False)
             self._auto_apagar.set_active(False)
             self._mostrar_maos.set_active(False)
-            if self.jogo_escolhido == "2":
-                self._area_opcoes.set_sensitive(True)
-            else:
-                self._area_opcoes.set_sensitive(False)
-            if self.jogo_escolhido == "2":
-                self._remover_palavra.set_visible(True)
-            else:
-                self._remover_palavra.set_visible(False)
-            self._jogo(None)  # é preciso chamar a primeira vez
+            self._area_opcoes.set_sensitive(self.jogo_escolhido == "2")
+            self._remover_palavra.set_visible(self.jogo_escolhido == "2")
+            self._jogo(None)
+            self._aluno.grab_focus()
 
-    def _colorir_texto(self, texto_p, texto):
-        """Método que colore um texto em um text_view."""
+    def _colorir_texto(self, texto_p: str, texto: str) -> None:
+        """Destaca em verde a palavra atual que o aluno está digitando."""
         prof = self._professor_texto
         condicoes = [
             bool(texto_p),
@@ -363,88 +606,126 @@ class Janela:
             texto.count(" ") != self.n_word_cache,
         ]
         if all(condicoes):
-            prof.set_text("")
-            generator = map("".join, re.findall(r"(\s*)(\S*)(\s*)", texto))
-            numero = len(list(generator))
-            prof.insert_markup(prof.get_end_iter(), colorir(texto_p, numero - 2), -1)
-            self.n_word_cache = numero
-            # numero <- texto.count(' ')
+            # Destaca a palavra correspondente ao número de espaços digitados
+            posicao = texto.count(" ")
+            markup = colorir(texto_p, posicao)
+            self._atualizando_programaticamente = True
+            try:
+                prof.set_text("")
+                prof.insert_markup(prof.get_end_iter(), markup, -1)
+            finally:
+                self._atualizando_programaticamente = False
+            self.n_word_cache = texto.count(" ")
 
-    def _jogo(self, widget):
-        """
-        Método que roda os jogos escolhidos quando algum jogo é escolhido.
-        """
-        # numero = int(self.jogo_escolhido) + 1
-        # self.n_jogos[str(numero)]()
+    def _jogo(self, _widget) -> None:
         self.n_jogos[self.jogo_escolhido]()
 
-    def _jogo1(self):
-        """Método que joga o jogo 1."""
-        letra = self._obter_texto('aluno')[-1:]  # não remova os pontos pois gera um bug
-        self._aluno_texto.set_text(letra)
+    def _jogo1(self) -> None:
+        """Jogo 1: Adivinhe a tecla."""
+        letra = self._obter_texto("aluno")[-1:]
+        self._set_buffer_text(self._aluno_texto, letra)
+
+        if self.cache and letra:
+            self._registrar_tentativa(letra == self.cache, 1)
+
         if letra == self.cache:
-            if self._niveis_botao.get_active_id() != "0":
+            if self.cache and self._niveis_botao.get_active_id() != "0":
                 self._definir_imagem(self.cache, "interrogacao", "pequenas_red")
             else:
                 self._normalizar_imagem()
             self.cache = choice(jogo1)
             self._definir_imagem(self.cache, "interrogacao", "pequenas")
 
-    def _jogo2(self):
-        """Método que roda o jogo 2."""
-        # é obrigatório chamar o _textos_iguais antes do if senão gera um bug
+    def _jogo2(self) -> None:
+        """Jogo 2: Digite palavras."""
         self._definir_imagem("backspace", "normais")
-        botao_ativo = int(self._niveis_botao.get_active_id())
+        botao_ativo = int(self._niveis_botao.get_active_id() or "0")
         if botao_ativo == 0:
             self._normalizar_imagem()
-        elif botao_ativo > 0:
+        elif botao_ativo > 0 and self.cache:
             self._definir_imagem(self.cache, "interrogacao", "pequenas_red")
+
         prof = self._professor_texto
-        texto = self._obter_texto('aluno')
-        texto_professor = self._obter_texto('professor')
-        self._textos_iguais_jogo_2(texto, texto_professor, prof, self._aluno_texto)
-        if not self._obter_texto('professor'):
-            self._professor_texto.set_text(choice(palavras))
+        texto = self._obter_texto("aluno")
+        texto_professor = self._obter_texto("professor")
+
+        if texto_professor:
+            if texto_professor.startswith(texto):
+                if len(texto) > self._prev_aluno_len:
+                    self._registrar_tentativa(True, len(texto) - self._prev_aluno_len)
+            elif texto and len(texto) >= self._prev_aluno_len:
+                self._registrar_tentativa(False, 1)
+
+        concluiu = self._textos_iguais_jogo_2(texto, texto_professor, prof, self._aluno_texto)
+        if concluiu:
+            self._prev_aluno_len = 0
+        else:
+            self._prev_aluno_len = len(self._obter_texto("aluno"))
+
+        if not self._obter_texto("professor") and palavras:
+            self._set_buffer_text(self._professor_texto, choice(palavras))
+            self.n_word_cache = -1
         self._imagens_jogo_2(prof, self._aluno_texto)
 
-    def _jogo3(self):
-        """Método que roda o jogo 3."""
-        letra = self._obter_texto('aluno')[-1:]  # não remova os pontos
-        self._aluno_texto.set_text(letra)
+    def _jogo3(self) -> None:
+        """Jogo 3: Treinar acentos."""
+        letra = self._obter_texto("aluno")[-1:]
+        self._set_buffer_text(self._aluno_texto, letra)
+
+        if self.cache and letra:
+            self._registrar_tentativa(letra == self.cache, 1)
+
         if letra == self.cache:
             self._normalizar_imagem()
             self.cache = choice(jogo4)
-            botao_ativo = int(self._niveis_botao.get_active_id())
+            botao_ativo = int(self._niveis_botao.get_active_id() or "0")
             if botao_ativo == 0:
                 self._definir_imagem(self.cache, "brancas")
-            if botao_ativo in [1, 2]:
-                self._definir_imagem(self.cache, 'interrogacao', 'pequenas')
-            self._professor_texto.set_text(self.cache)
+            else:
+                self._definir_imagem(self.cache, "interrogacao", "pequenas")
+            self._set_buffer_text(self._professor_texto, self.cache)
 
-    def _nivel_alterado(self, widget):
-        """Método que altera o nível dos jogos de palavras."""
-        jogo_id = self.jogo_escolhido + widget.get_active_id()
+    def _nivel_alterado(self, widget: Gtk.ComboBoxText) -> None:
+        """Altera o nível de dificuldade dos jogos."""
+        nivel = widget.get_active_id() or "0"
+        jogo_id = self.jogo_escolhido + nivel
         if jogo_id in ("12", "22"):
             for letra in jogo1:
                 self._definir_imagem(letra, "interrogacao", "pequenas_red")
-            self._definir_imagem(self.cache, "interrogacao", "pequenas")
         else:
-            for letra in jogo1:
-                self._definir_imagem(letra, "normais")
-            self._definir_imagem(self.cache, "interrogacao", "pequenas")
+            self._keyboard.reset_all()
 
-    def _remover_palavra_funcao(self, widget):
-        """Método que adiciona a palavra na lista negativa do arquivo palavras_erradas.txt."""
-        palavra = self._obter_texto('professor')
-        if palavra not in palavras_erradas:
-            palavras_erradas.append(palavra)
-            with open("palavras_erradas.txt", "a") as file:
-                file.write(palavra + "\n")
-        # é obrigatório chamar o self.aluno_digitando antes do professor_texto
-        # senão gera um bug
-        self.aluno_digitando(self._aluno_texto)
-        self._professor_texto.set_text(choice(palavras))
-        self.aluno_digitando(self._aluno_texto)
+        if self.cache:
+            if self.jogo_escolhido == "3" and nivel == "0":
+                self._definir_imagem(self.cache, "brancas")
+            else:
+                self._definir_imagem(self.cache, "interrogacao", "pequenas")
+        self._aluno.grab_focus()
+
+    def _remover_palavra_funcao(self, _widget) -> None:
+        """Adiciona a palavra atual à lista negativa e sorteia outra."""
+        palavra = self._obter_texto("professor").strip()
+        if palavra:
+            if palavra not in palavras_erradas:
+                palavras_erradas.append(palavra)
+                with open(palavras_erradas_path, "a", encoding="utf-8") as file:
+                    file.write(palavra + "\n")
+            if palavra in palavras:
+                palavras.remove(palavra)
+
+        self._normalizar_imagem()
+        self._set_buffer_text(self._aluno_texto, "")
+        self._prev_aluno_len = 0
+        if palavras:
+            self._set_buffer_text(self._professor_texto, choice(palavras))
+        else:
+            self._set_buffer_text(self._professor_texto, "")
+        self.n_word_cache = -1
+        if self.jogo_escolhido == "2":
+            self._imagens_jogo_2(self._professor_texto, self._aluno_texto)
+        else:
+            self.aluno_digitando(self._aluno_texto)
+        self._aluno.grab_focus()
 
 
 def main():

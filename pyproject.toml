@@ -10,7 +10,7 @@ python = "^3.10"
 pycairo = "^1.23.0"
 pygobject = "^3.42.2"
 
-
 [build-system]
+include-system-site-package = true
 requires = ["poetry-core"]
 build-backend = "poetry.core.masonry.api"
