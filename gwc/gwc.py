@@ -1,15 +1,17 @@
 import re
 import time
+import json
 from json import load
 from pathlib import Path
-from random import choice
+from random import choice, shuffle
 import sys
 
 import gi
 
 gi.require_version("GLib", "2.0")
+gi.require_version("Gdk", "3.0")
 gi.require_version("Gtk", "3.0")
-from gi.repository import GLib, Gtk  # noqa
+from gi.repository import Gdk, GLib, Gtk  # noqa
 
 from gwc.widgets import KeyboardWidget, ScalableImage  # noqa
 
@@ -82,11 +84,17 @@ class Janela:
         self._total_linhas_arquivo = 0
         self.n_word_cache = -1
         self.jogo_escolhido = "0"
+        self._caps_lock_ativo = False
+        self._sequencia_teclas = ""
+        self._sequencias_por_bloco = 0
+        self._progresso_teclas = {}
+        self._teclas_dominadas = set()
         self.n_jogos = {
             "0": lambda: None,
             "1": self._jogo1,
             "2": self._jogo2,
             "3": self._jogo3,
+            "4": self._jogo4,
         }
 
         # Estado responsivo
@@ -135,6 +143,7 @@ class Janela:
         self._reset_stats = self.builder.get_object("reset_stats")
         self._finger_label = self.builder.get_object("finger_label")
         self._stats_label = self.builder.get_object("stats_label")
+        self._rotulo_treino = self.builder.get_object("rotulo_treino")
 
         # Widgets responsivos de teclado e mãos
         self._keyboard = KeyboardWidget(local_da_execucao)
@@ -161,6 +170,10 @@ class Janela:
         self._janela.set_resizable(True)
         self._janela.set_size_request(480, 420)
         self._janela.set_title("GWC Learning — Aprenda a Digitar")
+        self.builder.get_object("text_box").get_style_context().add_class("card")
+        for child in self._sidebar_flow.get_children():
+            child.get_style_context().add_class("card")
+        self._aplicar_tema()
 
         # Conectando sinais
         self._janela.connect("destroy", Gtk.main_quit)
@@ -172,6 +185,7 @@ class Janela:
 
         self._mostrar_maos.connect("toggled", self.mostrar_imagem)
         self._aluno_texto.connect("end-user-action", self._on_aluno_user_action)
+        self._aluno.connect("key-press-event", self._on_aluno_key_press)
         self._professor_texto.connect("end-user-action", self.professor_digitando)
         self._auto_apagar.connect("toggled", self.auto_apagar_clicado)
         self._arquivo.connect("file-set", self.arquivo_escolhido)
@@ -182,6 +196,58 @@ class Janela:
         self._reset_stats.connect("clicked", self._resetar_metricas)
 
         self._atualizar_stats_label()
+
+    def _aplicar_tema(self) -> None:
+        """Aplica o tema do Matugen aos widgets da interface GTK (sem tocar no teclado)."""
+        paleta = {
+            "bg": "#202127", "surface": "#292a32", "text": "#e4e1e9",
+            "muted": "#bcb8c4", "accent": "#b8c5ff", "accent_text": "#202945",
+            "border": "#454650", "input": "#24252c", "selection": "#4b5075",
+        }
+        arquivo = Path.home() / ".cache/matugen/colors"
+        try:
+            dados = json.loads(arquivo.read_text(encoding="utf-8"))
+            cores_por_nome = {}
+
+            def coletar_cores(obj):
+                if isinstance(obj, dict):
+                    for chave, valor in obj.items():
+                        if isinstance(valor, str) and re.fullmatch(r"#[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?", valor):
+                            cores_por_nome[chave.lower()] = valor[:7]
+                        else:
+                            if isinstance(valor, dict):
+                                principal = valor.get("default")
+                                if isinstance(principal, str) and re.fullmatch(r"#[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?", principal):
+                                    cores_por_nome[chave.lower()] = principal[:7]
+                            coletar_cores(valor)
+                elif isinstance(obj, list):
+                    for valor in obj:
+                        coletar_cores(valor)
+
+            coletar_cores(dados)
+            for nome, valor in paleta.items():
+                chaves = {"bg": ("surface", "background", "surface_container_low"), "surface": ("surface_container", "surface_container_high", "surface_variant"), "text": ("on_surface", "foreground"), "muted": ("on_surface_variant", "secondary"), "accent": ("primary",), "accent_text": ("on_primary",), "border": ("outline_variant", "outline"), "input": ("surface_container_lowest", "surface_dim"), "selection": ("secondary_container",)}[nome]
+                cor = next((cores_por_nome[k] for k in chaves if k in cores_por_nome), None)
+                if cor:
+                    paleta[nome] = cor
+        except (OSError, ValueError, TypeError):
+            pass
+        css = f'''window {{ background-color: {paleta['bg']}; color: {paleta['text']}; }}
+        .card {{ background-color: {paleta['surface']}; border: 1px solid {paleta['border']}; border-radius: 12px; padding: 8px; }}
+        textview, textview text {{ background-color: {paleta['input']}; color: {paleta['text']}; }}
+        textview text selection {{ background-color: {paleta['selection']}; color: {paleta['text']}; }}
+        label {{ color: {paleta['text']}; }}
+        .secondary {{ color: {paleta['muted']}; }}
+        button, combobox, filechooserbutton {{ border-radius: 8px; }}
+        button {{ padding: 6px 10px; }}
+        button:hover {{ background-color: {paleta['selection']}; }}
+        button:checked, checkbutton:checked {{ color: {paleta['accent']}; }}
+        progressbar progress {{ background-color: {paleta['accent']}; }}'''
+        provider = Gtk.CssProvider()
+        provider.load_from_data(css.encode("utf-8"))
+        Gtk.StyleContext.add_provider_for_screen(
+            self._janela.get_screen(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
 
     def _aplicar_fonte(self, pt: int) -> None:
         if pt == self._current_font_pt:
@@ -249,6 +315,19 @@ class Janela:
             self.aluno_digitando(widget)
         else:
             self._jogo(widget)
+
+    def _on_aluno_key_press(self, _widget: Gtk.Widget, event: Gdk.EventKey) -> bool:
+        if event.keyval == Gdk.KEY_Caps_Lock:
+            self._caps_lock_ativo = not self._caps_lock_ativo
+            if self.jogo_escolhido in ("0", "2"):
+                self._normalizar_imagem()
+                if self.jogo_escolhido == "2":
+                    self._imagens_jogo_2(self._professor_texto, self._aluno_texto)
+                else:
+                    self._imagens(self._professor_texto, self._aluno_texto)
+        else:
+            self._caps_lock_ativo = bool(event.state & Gdk.ModifierType.LOCK_MASK)
+        return False
 
     def mostrar_imagem(self, widget: Gtk.CheckButton) -> None:
         """Mostra ou oculta o diagrama de posicionamento das mãos."""
@@ -367,7 +446,10 @@ class Janela:
 
         if texto_professor.startswith(texto) and texto_professor != texto:
             self.cache = texto_professor[len(texto):][0]
-            self._definir_imagem(self.cache, "brancas")
+            self._definir_imagem(
+                self.cache, "brancas",
+                sem_shift=self._caps_lock_ativo and self.cache.isalpha(),
+            )
         elif not texto_professor.startswith(texto):
             if all([texto, self._apagar]):
                 self._atualizando_programaticamente = True
@@ -395,9 +477,15 @@ class Janela:
             self.cache = texto_professor[len(texto):][0]
             botao_ativo = int(self._niveis_botao.get_active_id() or "0")
             if botao_ativo > 0:
-                self._definir_imagem(self.cache, "interrogacao", "pequenas")
+                self._definir_imagem(
+                    self.cache, "interrogacao", "pequenas",
+                    sem_shift=self._caps_lock_ativo and self.cache.isalpha(),
+                )
             else:
-                self._definir_imagem(self.cache, "brancas")
+                self._definir_imagem(
+                    self.cache, "brancas",
+                    sem_shift=self._caps_lock_ativo and self.cache.isalpha(),
+                )
         elif not texto_professor.startswith(texto):
             if all([texto, self._apagar]):
                 self._atualizando_programaticamente = True
@@ -451,7 +539,7 @@ class Janela:
             self._definir_imagem(self.prof_cache, "normais")
             self.prof_cache = ""
 
-    def _definir_imagem(self, letra: str, pasta: str, nomeNaoDicionario: str = "") -> None:
+    def _definir_imagem(self, letra: str, pasta: str, nomeNaoDicionario: str = "", sem_shift: bool = False) -> None:
         """Atualiza a aparência de uma ou mais teclas para um caractere."""
         if not letra:
             return
@@ -465,7 +553,7 @@ class Janela:
         if pasta == "brancas" and ultima_tecla is not None:
             self._dedos(letra, ultima_tecla)
 
-        if letra.isupper() and letra.lower() in lr and ultima_tecla is not None:
+        if letra.isupper() and letra.lower() in lr and ultima_tecla is not None and not sem_shift:
             shift = None
             if ultima_tecla.lower() in right_shift:
                 shift = "direito"
@@ -577,6 +665,14 @@ class Janela:
         self.red_cache = ""
         self.prof_cache = ""
         self.jogo_escolhido = widget.get_active_id() or "0"
+        self._caps_lock_ativo = False
+        self._sequencia_teclas = ""
+        self._sequencias_por_bloco = 0
+        self._prev_aluno_len = 0
+        self._progresso_teclas = {}
+        self._teclas_dominadas = set()
+        self._rotulo_treino.set_text("")
+        self._rotulo_treino.set_visible(self.jogo_escolhido == "4")
         self._niveis_botao.set_active_id("0")
 
         if self.jogo_escolhido == "0":
@@ -586,13 +682,14 @@ class Janela:
             self._area_opcoes.set_sensitive(True)
             self._remover_palavra.set_visible(False)
         else:
-            self._niveis.set_visible(True)
+            self._niveis.set_visible(self.jogo_escolhido != "4")
             self._professor.set_sensitive(False)
             self._area_arquivo.set_sensitive(False)
             self._auto_apagar.set_active(False)
             self._mostrar_maos.set_active(False)
             self._area_opcoes.set_sensitive(self.jogo_escolhido == "2")
             self._remover_palavra.set_visible(self.jogo_escolhido == "2")
+            self._rotulo_treino.set_visible(self.jogo_escolhido == "4")
             self._jogo(None)
             self._aluno.grab_focus()
 
@@ -684,6 +781,75 @@ class Janela:
             else:
                 self._definir_imagem(self.cache, "interrogacao", "pequenas")
             self._set_buffer_text(self._professor_texto, self.cache)
+
+    def _jogo4(self) -> None:
+        """Memoriza quatro sequências curtas, adaptando o conjunto às teclas dominadas."""
+        texto = self._obter_texto("aluno")
+        anterior = self._prev_aluno_len
+        if len(texto) > anterior and self._sequencia_teclas:
+            indice = min(anterior, 3)
+            tecla = texto[-1].lower()
+            esperada = self._sequencia_teclas[indice]
+            correta = tecla == esperada
+            self._registrar_tentativa(correta)
+            progresso = self._progresso_teclas.setdefault(esperada, [0, 0])
+            if correta:
+                progresso[0] += 1
+                if progresso[0] >= 8 and progresso[1] <= 2:
+                    self._teclas_dominadas.add(esperada)
+            else:
+                progresso[1] += 1
+                progresso[0] = 0
+                self._teclas_dominadas.discard(esperada)
+
+            if not correta and self._apagar:
+                self._set_buffer_text(self._aluno_texto, texto[:-1])
+                texto = texto[:-1]
+            else:
+                self._prev_aluno_len = len(texto)
+
+            if len(texto) >= 4:
+                self._normalizar_imagem()
+                self._set_buffer_text(self._aluno_texto, "")
+                self._prev_aluno_len = 0
+                self._sequencias_por_bloco += 1
+                if self._sequencias_por_bloco >= 4:
+                    self._sequencias_por_bloco = 0
+                    candidatos = [letra for letra in jogo1 if letra.isalpha() and letra not in self._teclas_dominadas]
+                    if not candidatos:
+                        self._teclas_dominadas.clear()
+                        candidatos = [letra for letra in jogo1 if letra.isalpha()]
+                    menos_dominadas = min(self._progresso_teclas.get(k, [0, 0])[0] for k in candidatos)
+                    grupo = [k for k in candidatos if self._progresso_teclas.get(k, [0, 0])[0] == menos_dominadas]
+                    self._tecla_treinada = choice(grupo)
+                self._gerar_sequencia_teclas()
+        elif len(texto) < anterior:
+            self._prev_aluno_len = len(texto)
+        elif not self._sequencia_teclas:
+            self._gerar_sequencia_teclas()
+
+        restante = self._sequencia_teclas[len(self._obter_texto("aluno")):]
+        self._definir_imagem(restante[0], "brancas")
+        dominadas = len(self._teclas_dominadas)
+        self._rotulo_treino.set_text(
+            f"Sequência {self._sequencias_por_bloco + 1} de 4  ·  tecla em treino: {self._tecla_treinada.upper()}  ·  dominadas: {dominadas}"
+        )
+
+    def _gerar_sequencia_teclas(self) -> None:
+        disponiveis = [letra for letra in jogo1 if letra.isalpha() and letra not in self._teclas_dominadas]
+        if not disponiveis:
+            self._teclas_dominadas.clear()
+            disponiveis = [letra for letra in jogo1 if letra.isalpha()]
+        menos_dominadas = min(self._progresso_teclas.get(k, [0, 0])[0] for k in disponiveis)
+        grupo = [k for k in disponiveis if self._progresso_teclas.get(k, [0, 0])[0] == menos_dominadas]
+        atual = getattr(self, "_tecla_treinada", None)
+        self._tecla_treinada = atual if atual in grupo else choice(grupo)
+        exercitadas = [self._tecla_treinada] * 2
+        repertorio = sorted(self._teclas_dominadas | {self._tecla_treinada})
+        while len(exercitadas) < 4:
+            exercitadas.append(choice(repertorio))
+        shuffle(exercitadas)
+        self._sequencia_teclas = "".join(exercitadas)
 
     def _nivel_alterado(self, widget: Gtk.ComboBoxText) -> None:
         """Altera o nível de dificuldade dos jogos."""
