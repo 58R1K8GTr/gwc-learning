@@ -44,6 +44,7 @@ dedos = [
 jogo1 = "abcdefghijklmnopqrstuvxwyzç,.;/~]´[\\"
 jogo4 = "ãêáõôéâíóúà`´~^" + "ãêáõôéâíóúà".upper()
 caracteres_pt_br = "abcdefghijklmnopqrstuvwxyzç"
+ACERTOS_CONSECUTIVOS_PARA_DOMINIO = 20
 
 with open(local_da_execucao / "palavras.txt", "r", encoding="utf-8") as file:
     palavras = {p.strip() for p in file if p.strip()}
@@ -799,7 +800,7 @@ class Janela:
             if digitado == esperado:
                 self._registrar_tentativa(True)
                 progresso[0] += 1
-                if progresso[0] >= 8:
+                if progresso[0] >= ACERTOS_CONSECUTIVOS_PARA_DOMINIO:
                     self._teclas_dominadas.add(esperado)
             else:
                 self._registrar_tentativa(False)
