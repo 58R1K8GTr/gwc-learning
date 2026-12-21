@@ -43,6 +43,7 @@ dedos = [
 ]
 jogo1 = "abcdefghijklmnopqrstuvxwyzç,.;/~]´[\\"
 jogo4 = "ãêáõôéâíóúà`´~^" + "ãêáõôéâíóúà".upper()
+caracteres_pt_br = "abcdefghijklmnopqrstuvwxyzç"
 
 with open(local_da_execucao / "palavras.txt", "r", encoding="utf-8") as file:
     palavras = {p.strip() for p in file if p.strip()}
@@ -86,15 +87,16 @@ class Janela:
         self.jogo_escolhido = "0"
         self._caps_lock_ativo = False
         self._sequencia_teclas = ""
-        self._sequencias_por_bloco = 0
         self._progresso_teclas = {}
         self._teclas_dominadas = set()
+        self._par_teclas = []
+        self._sequencias_par = 0
         self.n_jogos = {
             "0": lambda: None,
             "1": self._jogo1,
             "2": self._jogo2,
             "3": self._jogo3,
-            "4": self._jogo4,
+            "5": self._jogo5,
         }
 
         # Estado responsivo
@@ -667,12 +669,13 @@ class Janela:
         self.jogo_escolhido = widget.get_active_id() or "0"
         self._caps_lock_ativo = False
         self._sequencia_teclas = ""
-        self._sequencias_por_bloco = 0
         self._prev_aluno_len = 0
         self._progresso_teclas = {}
         self._teclas_dominadas = set()
+        self._par_teclas = []
+        self._sequencias_par = 0
         self._rotulo_treino.set_text("")
-        self._rotulo_treino.set_visible(self.jogo_escolhido == "4")
+        self._rotulo_treino.set_visible(self.jogo_escolhido == "5")
         self._niveis_botao.set_active_id("0")
 
         if self.jogo_escolhido == "0":
@@ -682,14 +685,14 @@ class Janela:
             self._area_opcoes.set_sensitive(True)
             self._remover_palavra.set_visible(False)
         else:
-            self._niveis.set_visible(self.jogo_escolhido != "4")
+            self._niveis.set_visible(self.jogo_escolhido != "5")
             self._professor.set_sensitive(False)
             self._area_arquivo.set_sensitive(False)
             self._auto_apagar.set_active(False)
             self._mostrar_maos.set_active(False)
             self._area_opcoes.set_sensitive(self.jogo_escolhido == "2")
             self._remover_palavra.set_visible(self.jogo_escolhido == "2")
-            self._rotulo_treino.set_visible(self.jogo_escolhido == "4")
+            self._rotulo_treino.set_visible(self.jogo_escolhido == "5")
             self._jogo(None)
             self._aluno.grab_focus()
 
@@ -782,27 +785,28 @@ class Janela:
                 self._definir_imagem(self.cache, "interrogacao", "pequenas")
             self._set_buffer_text(self._professor_texto, self.cache)
 
-    def _jogo4(self) -> None:
-        """Memoriza quatro sequências curtas, adaptando o conjunto às teclas dominadas."""
+    def _jogo5(self) -> None:
+        """Treina quatro sequências aleatórias com duas teclas e troca as dominadas."""
+        if len(self._par_teclas) < 2:
+            self._atualizar_par_teclas()
         texto = self._obter_texto("aluno")
         anterior = self._prev_aluno_len
-        if len(texto) > anterior and self._sequencia_teclas:
-            indice = min(anterior, 3)
-            tecla = texto[-1].lower()
-            esperada = self._sequencia_teclas[indice]
-            correta = tecla == esperada
-            self._registrar_tentativa(correta)
-            progresso = self._progresso_teclas.setdefault(esperada, [0, 0])
-            if correta:
-                progresso[0] += 1
-                if progresso[0] >= 8 and progresso[1] <= 2:
-                    self._teclas_dominadas.add(esperada)
-            else:
-                progresso[1] += 1
-                progresso[0] = 0
-                self._teclas_dominadas.discard(esperada)
 
-            if not correta and self._apagar:
+        if len(texto) > anterior and self._sequencia_teclas:
+            esperado = self._sequencia_teclas[min(anterior, 3)]
+            digitado = texto[-1].lower()
+            progresso = self._progresso_teclas.setdefault(esperado, [0, 0])
+            if digitado == esperado:
+                self._registrar_tentativa(True)
+                progresso[0] += 1
+                if progresso[0] >= 8:
+                    self._teclas_dominadas.add(esperado)
+            else:
+                self._registrar_tentativa(False)
+                progresso[0] = 0
+                progresso[1] += 1
+
+            if digitado != esperado and self._apagar:
                 self._set_buffer_text(self._aluno_texto, texto[:-1])
                 texto = texto[:-1]
             else:
@@ -812,44 +816,55 @@ class Janela:
                 self._normalizar_imagem()
                 self._set_buffer_text(self._aluno_texto, "")
                 self._prev_aluno_len = 0
-                self._sequencias_por_bloco += 1
-                if self._sequencias_por_bloco >= 4:
-                    self._sequencias_por_bloco = 0
-                    candidatos = [letra for letra in jogo1 if letra.isalpha() and letra not in self._teclas_dominadas]
-                    if not candidatos:
-                        self._teclas_dominadas.clear()
-                        candidatos = [letra for letra in jogo1 if letra.isalpha()]
-                    menos_dominadas = min(self._progresso_teclas.get(k, [0, 0])[0] for k in candidatos)
-                    grupo = [k for k in candidatos if self._progresso_teclas.get(k, [0, 0])[0] == menos_dominadas]
-                    self._tecla_treinada = choice(grupo)
-                self._gerar_sequencia_teclas()
+                self._sequencias_par = (self._sequencias_par + 1) % 4
+                self._atualizar_par_teclas()
+                self._gerar_sequencia_par()
         elif len(texto) < anterior:
             self._prev_aluno_len = len(texto)
         elif not self._sequencia_teclas:
-            self._gerar_sequencia_teclas()
+            self._gerar_sequencia_par()
 
-        restante = self._sequencia_teclas[len(self._obter_texto("aluno")):]
-        self._definir_imagem(restante[0], "brancas")
-        dominadas = len(self._teclas_dominadas)
+        if not self._par_teclas:
+            self._normalizar_imagem()
+            self._set_buffer_text(self._professor_texto, "")
+            self._rotulo_treino.set_text(
+                "Parabéns! Você memorizou todos os caracteres do português brasileiro."
+            )
+            return
+
+        if self._obter_texto("professor") != self._sequencia_teclas:
+            self._set_buffer_text(self._professor_texto, self._sequencia_teclas)
+        self._normalizar_imagem()
+        self._imagens(self._professor_texto, self._aluno_texto)
+        par = " + ".join(tecla.upper() for tecla in self._par_teclas)
         self._rotulo_treino.set_text(
-            f"Sequência {self._sequencias_por_bloco + 1} de 4  ·  tecla em treino: {self._tecla_treinada.upper()}  ·  dominadas: {dominadas}"
+            f"Sequência {self._sequencias_par + 1} de 4  ·  teclas: {par}  ·  dominadas: {len(self._teclas_dominadas)}/{len(caracteres_pt_br)}"
         )
 
-    def _gerar_sequencia_teclas(self) -> None:
-        disponiveis = [letra for letra in jogo1 if letra.isalpha() and letra not in self._teclas_dominadas]
-        if not disponiveis:
-            self._teclas_dominadas.clear()
-            disponiveis = [letra for letra in jogo1 if letra.isalpha()]
-        menos_dominadas = min(self._progresso_teclas.get(k, [0, 0])[0] for k in disponiveis)
-        grupo = [k for k in disponiveis if self._progresso_teclas.get(k, [0, 0])[0] == menos_dominadas]
-        atual = getattr(self, "_tecla_treinada", None)
-        self._tecla_treinada = atual if atual in grupo else choice(grupo)
-        exercitadas = [self._tecla_treinada] * 2
-        repertorio = sorted(self._teclas_dominadas | {self._tecla_treinada})
-        while len(exercitadas) < 4:
-            exercitadas.append(choice(repertorio))
-        shuffle(exercitadas)
-        self._sequencia_teclas = "".join(exercitadas)
+    def _atualizar_par_teclas(self) -> None:
+        """Conserva teclas em treino e repõe cada tecla dominada por uma nova."""
+        candidatos = [letra for letra in caracteres_pt_br if letra not in self._teclas_dominadas]
+        par = [letra for letra in self._par_teclas if letra in candidatos]
+        while len(par) < min(2, len(candidatos)):
+            disponiveis = [letra for letra in candidatos if letra not in par]
+            menor_progresso = min(self._progresso_teclas.get(letra, [0, 0])[0] for letra in disponiveis)
+            menos_praticadas = [letra for letra in disponiveis if self._progresso_teclas.get(letra, [0, 0])[0] == menor_progresso]
+            par.append(choice(menos_praticadas))
+        self._par_teclas = par
+
+    def _gerar_sequencia_par(self) -> None:
+        if not self._par_teclas:
+            self._atualizar_par_teclas()
+        if not self._par_teclas:
+            self._sequencia_teclas = ""
+            return
+        sequencia = [choice(self._par_teclas) for _ in range(4)]
+        # Cada sequência apresenta as duas teclas do par ao menos uma vez.
+        for indice, tecla in enumerate(self._par_teclas):
+            if tecla not in sequencia:
+                sequencia[indice] = tecla
+        shuffle(sequencia)
+        self._sequencia_teclas = "".join(sequencia)
 
     def _nivel_alterado(self, widget: Gtk.ComboBoxText) -> None:
         """Altera o nível de dificuldade dos jogos."""

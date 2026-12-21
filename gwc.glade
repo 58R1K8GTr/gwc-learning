@@ -417,6 +417,7 @@
                               <item id="1" translatable="yes">Adivinhe a tecla</item>
                               <item id="2" translatable="yes">Digite palavras</item>
                               <item id="3" translatable="yes">Treinar acentos</item>
+                              <item id="5" translatable="yes">Memorizar teclas</item>
                             </items>
                           </object>
                           <packing>
